@@ -10,9 +10,10 @@ PS8, so they should match what Vivado expects when elaborating the design.
 
 The PS8 primitive is dramatically larger than PS7 (~1000 ports vs. ~150), so
 this wrapper only covers the subset that has a direct PS7 analogue and that
-most fabric-facing designs actually use:
+most fabric-facing designs actually use, plus the ACE port:
 
 * the general purpose AXI ports (3 master, 7 slave) and the ACP port
+* the ACE port (S_AXI_ACE_FPD, see ``s_ace_fpd`` below), which PS7 lacks
 * the DDR (DDR3/3L/4, LPDDR3/4) memory interface and MIO/boot pins
 * the EMIO peripherals: GPIO, I2C0/1, CAN0/1, UART0/1, SPI0/1, SDIO0/1,
   TTC0-3, WDT0/1, and the 4 gigabit Ethernet (GEM) MACs
@@ -24,7 +25,7 @@ import operator
 import ramda as R
 from migen import *  # noqa
 from migen.genlib.record import DIR_S_TO_M, DIR_M_TO_S, DIR_NONE
-from ..interconnect import Interface
+from ..interconnect import Interface, ace
 
 
 __all__ = ["PS8", "ddr_rec", "enet_rec"]
@@ -111,6 +112,28 @@ acp_user_rec = partial(Record, [
     ("awuser", 2, DIR_S_TO_M),
     ("aruser", 2, DIR_S_TO_M),
 ])
+
+# S_AXI_ACE_FPD's AxUSER[9:0] is the master ID that the XMPUs check, and the
+# PL must drive it as {4'b1111, AXI ID[5:0]} (UG1085 ch. 16). Like Xilinx's
+# zynq_ultra_ps_e IP, the wrapper ties AxUSER[15:6] to {6'b0, 4'b1111} (see
+# connect_ace_user), so awuser/aruser here are AxUSER[5:0]: drive them with
+# the transaction's AXI ID.
+ace_user_rec = partial(Record, [
+    ("awuser", 6, DIR_S_TO_M),
+    ("aruser", 6, DIR_S_TO_M),
+    ("wuser", 1, DIR_S_TO_M),
+    ("ruser", 1, DIR_M_TO_S),
+    ("buser", 1, DIR_M_TO_S),
+])
+
+
+def connect_ace_user(user):
+    """Instance ports for ace_user_rec, with AxUSER[15:6] tied off."""
+    def full(v):
+        if v is user.awuser or v is user.aruser:
+            return Cat(v, C(0b1111, 4), C(0, 6))
+        return v
+    return valmap(full, connect_interface(user))
 
 ps_rec = partial(Record, [
     ("clk", 1),
@@ -366,6 +389,17 @@ class PS8(Module):
             data_width=128, addr_width=40, id_width=5, name="s_axi_acp")
         self.s_axi_acp_user = acp_user_rec(name="s_axi_acp")
 
+        # ACE slave port (S_AXI_ACE_FPD), on CCI-400 slave interface S4.
+        # Usable as full ACE or ACE-Lite; see interconnect/ace.py. The
+        # address pins are 44 bits wide, but UG1085 gives a 40-bit physical
+        # address. The CCI-400 sends nothing on the snoop channel (ac) until
+        # software sets Snoop_Control_Register_S4's snoop or DVM enables
+        # (both 0 after reset), so leaving the port unused is safe as long as
+        # they stay 0. Clocked by PLACECLK, from cd_sys like the other ports.
+        self.s_ace_fpd = ace.Interface(
+            data_width=128, addr_width=44, id_width=6, name="s_ace_fpd")
+        self.s_ace_fpd_user = ace_user_rec(name="s_ace_fpd")
+
         self.ttc0 = ttc_rec(name="ttc0")
         self.ttc1 = ttc_rec(name="ttc1")
         self.ttc2 = ttc_rec(name="ttc2")
@@ -448,6 +482,9 @@ class PS8(Module):
             connect_interface(s_axi_acp_global),
             connect_interface(self.s_axi_acp_user),
             connect_s_axi(self.s_axi_acp),
+            dict(i_PLACECLK=ClockSignal()),
+            connect_ace_user(self.s_ace_fpd_user),
+            connect_s_axi(self.s_ace_fpd),
             # PS8 DDR pad ports (PSS_ALTO_CORE_PAD_DRAM*) are PS-dedicated pads
             # that Vivado manages internally.  Do NOT connect them to any PL
             # signal (platform.request("ddr") or otherwise): the router cannot
